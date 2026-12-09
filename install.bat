@@ -59,7 +59,7 @@ if not errorlevel 1 (
 
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\Offline OCR.lnk');" ^
-  "$s.TargetPath='%~dp0.venv\Scripts\pythonw.exe'; $s.Arguments='\"%~dp0app.py\"'; $s.WorkingDirectory='%~dp0'; $s.Save()" >nul 2>nul
+  "$s.TargetPath='%~dp0.venv\Scripts\pythonw.exe'; $s.Arguments='\"%~dp0app.py\"'; $s.WorkingDirectory='%~dp0'; $s.IconLocation='%~dp0ocrapp\gui\icon\app.ico'; $s.Save()" >nul 2>nul
 
 echo.
 echo Installation complete. Start the app with run.bat or the "Offline OCR" desktop shortcut.
