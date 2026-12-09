@@ -484,12 +484,16 @@ class OCREngine:
         Returns the table blocks and the page lines that are outside every table."""
         from . import grid_tables
 
+        self._scan = None
         try:
             # fills (shaded rows, coloured headers, halftone dots) flattened to white;
             # cells are read from this image too, so text on dark fills reads well
             clean, shaded = grid_tables.prepare(img)
             tables = grid_tables.find_tables(clean, shaded=shaded)
             if shaded.any():  # read shaded cells from the flattened image, the rest as scanned
+                # cells with light text on a dark fill are read from the scan, inverted
+                # (_read_cell): sharper letters than the flattened copy
+                self._scan = img
                 img = img.copy()
                 img[shaded > 0] = clean[shaded > 0]
         except Exception as e:
@@ -538,12 +542,24 @@ class OCREngine:
         """Printed-text OCR of one table cell (the crop stops text running into the
         next cell). Lines come back in page coordinates."""
         x1, y1, x2, y2 = [int(v) for v in box]
+        scan = getattr(self, "_scan", None)
+        if scan is not None and scan.shape == img.shape and _light_text(scan[y1:y2, x1:x2]):
+            img = 255 - scan
         crop = _erase_rules(img[y1:y2, x1:x2].copy())
         if crop.size == 0:
             return []
+        crop = _cell_contrast(crop)
         pad = 10
         padded = cv2.copyMakeBorder(crop, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=(255, 255, 255))
         res = self.ocr_model().ocr(padded, det=True, rec=True, cls=False)
+        lines = (res[0] or []) if res else []
+        at_edge = y1 <= 0 or x1 <= 0 or y2 >= img.shape[0] or x2 >= img.shape[1]
+        if at_edge and len(lines) == 1 and crop.shape[0] < 60:
+            # one short line cut by the image edge: recognising the whole cell avoids a
+            # detection box that clips the letters further
+            r = self.ocr_model().ocr(padded, det=False, rec=True, cls=False)
+            if r and r[0] and r[0][0][0].strip() and r[0][0][1] > lines[0][1][1]:
+                res = [[(lines[0][0], r[0][0])]]
         out = []
         for item in (res[0] or []) if res else []:
             poly, (text, conf) = item
@@ -828,6 +844,36 @@ class OCREngine:
 
 _MATH_WORDS = {"sin", "cos", "tan", "exp", "log", "lim", "sinh", "cosh", "tanh", "arcsin", "arccos", "arctan",
                 "max", "min", "sup", "inf", "det", "mod"}
+
+
+def _light_text(crop: np.ndarray) -> bool:
+    """True when the writing in a cell is lighter than its fill (white on dark)."""
+    g = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    if g.size < 50:
+        return False
+    bg = float(np.median(g))
+    if bg > 200:
+        return False
+    if bg > 170:
+        return False
+    # solid fill with near-white letters; halftone or light fills with dark text are not
+    smooth = cv2.medianBlur(g, 5)
+    if np.mean(cv2.absdiff(g, smooth)) > 12:
+        return False  # halftone dots: the flattened copy reads better
+    light = int((smooth > max(bg + 60, 190)).sum())
+    dark = int((smooth < bg - 50).sum())
+    return light > 30 and light > 3 * dark
+
+
+def _cell_contrast(crop: np.ndarray) -> np.ndarray:
+    """Dark text on white for one cell: a dark-filled cell (white text) is inverted."""
+    g = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    if g.size < 50:
+        return crop
+    if np.median(g) < 110:  # white text on a dark fill
+        crop = 255 - crop
+        g = 255 - g
+    return crop
 
 
 def _erase_rules(crop: np.ndarray) -> np.ndarray:

@@ -196,8 +196,116 @@ def find_tables(img: np.ndarray, min_rows: int = 2, min_cols: int = 2,
         t.cols = [c + x for c in cols]
         t.bbox = [int(x), int(y), int(x + w), int(y + h)]
         tables.append(t)
+    tables += _open_tables(img, horiz, vert, shaded, tables)
     tables.sort(key=lambda t: (t.bbox[1], t.bbox[0]))
     return tables
+
+
+def _open_tables(img: np.ndarray, horiz: np.ndarray, vert: np.ndarray, shaded: np.ndarray | None,
+                 found: list) -> list[GridTable]:
+    """Tables with a rule (or fill edge) between rows but no vertical rules: the
+    columns are the white gutters that run through every row. Common in journals
+    (shaded tables with row rules only) and in cropped table screenshots, where the
+    table runs to the edges of the image. Only accepted when the table is shaded or
+    fills the image from side to side, so ruled notebook paper is not taken for one."""
+    H, W = horiz.shape
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    bw = _binarize(gray)
+    # vertical rule pixels count as gutter, not as writing
+    bw = cv2.bitwise_and(bw, cv2.bitwise_not(vert))
+    # long horizontal rules, not inside a table already found
+    n, lab, st, _ = cv2.connectedComponentsWithStats(horiz, connectivity=8)
+    rules = []
+    for i in range(1, n):
+        x, y, w, h, _a = st[i]
+        if w < 0.5 * W or h > 12:
+            continue
+        cy = y + h // 2
+        if any(t.bbox[1] - 5 <= cy <= t.bbox[3] + 5 for t in found):
+            continue
+        rules.append((cy, x, x + w))
+    if len(rules) < 2:
+        return []
+    rules.sort()
+    x1 = int(np.median([r[1] for r in rules]))
+    x2 = int(np.median([r[2] for r in rules]))
+    rules = [r for r in rules if abs(r[1] - x1) < 0.05 * W and abs(r[2] - x2) < 0.05 * W]
+    if len(rules) < 2:
+        return []
+    ys = _positions(np.bincount([r[0] for r in rules], minlength=H).astype(float), 0.5, 8)
+    edge_to_edge = x1 < 0.03 * W and x2 > 0.97 * W
+    # a table cropped at the image edges: the image border closes the first / last row
+    ink_rows = np.where((bw[:, max(0, x1):x2] > 0).mean(axis=1) > 0.002)[0]
+    if edge_to_edge and len(ink_rows):
+        if ink_rows[0] < ys[0] - 10 and ys[0] < 0.4 * H:
+            ys = [0] + ys
+        if ink_rows[-1] > ys[-1] + 10 and ys[-1] > 0.6 * H:
+            ys = ys + [H - 1]
+    if len(ys) < 4:  # at least 3 rows (header + 2)
+        return []
+    y1, y2 = ys[0], ys[-1]
+    if shaded is not None:
+        is_shaded = shaded[y1:y2, x1:x2].mean() >= 128
+    else:
+        is_shaded = False
+    if not (is_shaded or edge_to_edge):
+        return []
+    # gutters: x positions with no ink in any body row (the header may span columns)
+    body = list(zip(ys[1:-1], ys[2:])) if len(ys) >= 4 else list(zip(ys[:-1], ys[1:]))
+    used = np.zeros(x2 - x1, bool)
+    for a, b in body:
+        if b - a > 10:
+            used |= (bw[a + 4:b - 4, x1:x2] > 0).any(axis=0)
+    xh = text_xheight(bw[y1:y2, x1:x2])
+    min_gap = max(10, int(0.9 * xh))
+    cols, run = [x1], 0
+    for i, u in enumerate(used):
+        if not u:
+            run += 1
+            continue
+        if run >= min_gap and i - run > 4:
+            cols.append(x1 + i - run // 2 - 1)
+        run = 0
+    cols.append(x2)
+    if len(cols) < 3:
+        return []
+    # synthetic rule masks: real row rules + image-edge rows; a column line in every
+    # row band that no writing crosses
+    sub_h = np.zeros((y2 - y1 + 1, x2 - x1 + 1), np.uint8)
+    for y in ys:
+        sub_h[max(0, y - y1 - 1):y - y1 + 2, :] = 255
+    sub_v = np.zeros_like(sub_h)
+    rows_l = [y - y1 for y in ys]
+    cols_l = [c - x1 for c in cols]
+    for a, b in zip(rows_l[:-1], rows_l[1:]):
+        for c in cols_l:
+            seg = bw[y1 + a + 4:y1 + b - 4, x1 + max(0, c - 2):x1 + c + 3]
+            if seg.size == 0 or (seg > 0).any(axis=1).mean() < 0.05:
+                sub_v[a:b, max(0, c - 1):c + 2] = 255
+    t = _build(sub_h, sub_v, rows_l, cols_l)
+    for c in t.cells:
+        c.box = [c.box[0] + x1, c.box[1] + y1, c.box[2] + x1, c.box[3] + y1]
+        # a table cropped at the image edge: keep letters that touch the edge
+        if c.box[0] <= 3:
+            c.box[0] = 0
+        if c.box[1] <= 3:
+            c.box[1] = 0
+        if c.box[2] >= W - 4:
+            c.box[2] = W
+        if c.box[3] >= H - 4:
+            c.box[3] = H
+    t.rows, t.cols = list(ys), list(cols)
+    t.bbox = [int(x1), int(y1), int(x2), int(y2)]
+    return [t]
+
+
+def text_xheight(bw: np.ndarray) -> float:
+    n, _, st, _ = cv2.connectedComponentsWithStats(bw, connectivity=8)
+    if n < 2:
+        return 12.0
+    h, w = st[1:, 3], st[1:, 2]
+    ok = (h >= 4) & (h <= 80) & (w <= 3 * h)
+    return float(np.median(h[ok])) if ok.any() else 12.0
 
 
 def _is_real_table(horiz: np.ndarray, vert: np.ndarray, rows: list[int], cols: list[int]) -> bool:
