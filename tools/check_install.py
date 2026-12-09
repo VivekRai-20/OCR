@@ -45,6 +45,14 @@ def main() -> int:
             ok = False
             print(f"  MISSING {f.relative_to(ROOT)}")
     print("  models: all present" if all(f.exists() for f in need) else "  models: incomplete")
+    try:  # optional parts: reported, never a failure
+        from ocrapp import cleanup, patram
+
+        why = patram.status()
+        print("  Patram (optional): " + ("installed" if not why else f"not installed - {why}"))
+        print("  UVDoc page flattening (optional): " + ("installed" if cleanup.dewarp_available() else "not installed"))
+    except Exception as e:
+        print("  optional parts: could not check -", e)
 
     if "--ocr" in sys.argv:
         # prove that nothing reaches the network: any connection attempt raises

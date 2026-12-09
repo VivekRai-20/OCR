@@ -153,8 +153,10 @@ class BlockEditor(QWidget):
         self._loading = True
         self.kind.setCurrentText(b.kind)
         hand = sum(1 for l in b.lines if l.source == "hand")
+        pat = sum(1 for l in b.lines if l.source == "patram")
         low = sum(1 for l in b.lines if l.conf < 0.7)
-        self.info.setText(f"{len(b.lines)} lines, {hand} read as handwriting, {low} low-confidence"
+        self.info.setText(f"{len(b.lines)} lines, {hand} read as handwriting, "
+                          + (f"{pat} read by Patram, " if pat else "") + f"{low} low-confidence"
                           + ("  |  edit the LaTeX below" if b.kind == "formula" else ""))
         if b.kind == "table":
             grid = table_grid(b)

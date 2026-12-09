@@ -2,7 +2,8 @@
 The OCR engine. Fully offline: every model is loaded from models/.
 
 Per page:
- 1. optional enhancement (denoise + contrast)
+ 1. scan cleanup (cleanup.py: page crop, shadows, size, noise, contrast, blur;
+    only the steps the page needs)
  2. page orientation (0/90/180/270) chosen by OCR confidence
  3. deskew: median angle of detected text lines, any angle up to +-45 deg
  4. PaddleOCR PP-OCRv4 detection + recognition of every text line; slanted or
@@ -13,6 +14,10 @@ Per page:
  7. equations -> LaTeX-OCR (ONNX)
  8. handwriting -> TrOCR re-reads lines (all lines in "handwritten" mode, and
     low-confidence lines in "auto" mode, keeping the more confident reading)
+
+Optional Patram (patram.py) is used only for the tasks switched on in the
+settings: whole handwritten / poor / clean pages, ruled-table cells, doubtful
+lines, borderless tables and formulas. Without it the pipeline is unchanged.
 """
 from __future__ import annotations
 
@@ -28,7 +33,8 @@ from . import compat
 
 compat.prepare()
 
-from . import imaging, vlm  # noqa: E402
+from . import cleanup, imaging, vlm  # noqa: E402
+from . import patram as patram_mod  # noqa: E402
 from .model import Block, Document, Line, Page  # noqa: E402
 from .paths import PADDLE, paddle_dict  # noqa: E402
 from .settings import OCRSettings, apply_corrections, load_corrections  # noqa: E402
@@ -63,6 +69,9 @@ class OCREngine:
         self._formula = None
         self._vlm = None
         self._vlm_key = None
+        self._patram = None
+        self._patram_key = None
+        self._patram_err = ""
         self.cancelled = False
 
     # ------------------------------------------------------------------ models
@@ -209,6 +218,130 @@ class OCREngine:
         a, w = np.asarray(angles)[order], np.asarray(weights)[order]
         return float(a[np.searchsorted(np.cumsum(w), w.sum() / 2)])  # weighted median
 
+    # ------------------------------------------------------------ Patram
+    def patram_ready(self) -> bool:
+        s = self.s
+        if not s.use_patram or s.reader == "classic":
+            return False
+        if self._patram_err and self._patram_key == self._patram_wanted():
+            return False  # failed with these settings already: do not retry on every page
+        return patram_mod.available()
+
+    def _patram_wanted(self) -> tuple:
+        return (self.s.vlm_device, self.s.patram_precision, self.s.patram_max_side)
+
+    def patram_model(self):
+        key = self._patram_wanted()
+        if self._patram is None or self._patram_key != key:
+            if self._patram is not None:
+                self._patram.close()
+            self._patram, self._patram_err, self._patram_key = None, "", key
+            try:
+                self._patram = patram_mod.PatramReader(device=self.s.vlm_device, max_side=self.s.patram_max_side,
+                                                       precision=self.s.patram_precision)
+            except Exception as e:
+                self._patram_err = str(e)
+                raise
+        return self._patram
+
+    def _pt(self, wanted: bool, notes: Optional[list] = None):
+        """The Patram reader when it is switched on for this task and works, else None."""
+        if not wanted or not self.patram_ready():
+            return None
+        try:
+            return self.patram_model()
+        except Exception as e:
+            if notes is not None:
+                notes.append(f"Patram unavailable ({e}); used the standard readers")
+            return None
+
+    def close(self) -> None:
+        if self._patram is not None:
+            self._patram.close()
+            self._patram = None
+
+    def _page_kind(self, lines: list[Line], quality) -> str:
+        """hand | poor | clean - decides which page reader is used."""
+        if self.s.mode == "handwritten" or (self.s.mode == "auto" and looks_handwritten(lines)):
+            return "hand"
+        issues = [i for i in getattr(quality, "issues", []) if i != "small text"]
+        if issues or _low_confidence(lines, self.s.hw_threshold):
+            return "poor"
+        return "clean"
+
+    def _read_formula(self, crop: np.ndarray, hint: str = "", quick: bool = False, notes: Optional[list] = None) -> str:
+        pt = self._pt(self.s.patram_formulas, notes)
+        if pt is not None:
+            try:
+                latex = pt.read(crop, task="formula", max_new_tokens=600).strip().strip("$").strip()
+                if latex and _plausible_latex(latex, hint):
+                    return latex
+            except Exception as e:
+                if notes is not None:
+                    notes.append(f"Patram formula failed: {e}")
+        return self.formula_model().read(crop, hint=hint, quick=quick)
+
+    def _patram_lines(self, img: np.ndarray, lines: list[Line], notes: list, say) -> None:
+        """Doubtful lines left by the classic readers are re-read by Patram."""
+        todo = [l for l in lines if l.conf < self.s.hw_threshold and l.source != "patram"]
+        if not todo:
+            return
+        pt = self._pt(self.s.patram_lines, notes)
+        if pt is None:
+            return
+        todo = sorted(todo, key=lambda l: l.conf)[:150]
+        changed = 0
+        for k, l in enumerate(todo):
+            if self.cancelled:
+                break
+            if k % 10 == 0:
+                say(f"Patram: doubtful lines {k + 1}/{len(todo)}", 0.6)
+            try:
+                text, c = pt.read_crop(imaging.crop_poly(img, l.poly), "line")
+            except Exception as e:
+                notes.append(f"Patram line reading stopped: {e}")
+                break
+            if not text or text == l.text:
+                continue
+            if c >= 0.6 and c >= l.conf - 0.1:
+                l.alt_text, l.alt_conf = l.text, l.conf
+                l.text, l.conf, l.source = text, c, "patram"
+                changed += 1
+            elif not l.alt_text:
+                l.alt_text, l.alt_conf = text, c
+        notes.append(f"Patram re-read {len(todo)} doubtful line(s), changed {changed}")
+
+    def _patram_cells(self, img: np.ndarray, todo: list[tuple], notes: list, pt) -> bool:
+        """Ruled-table cells with handwriting or doubtful print, read by Patram.
+        Returns False when it could not run (the caller then uses TrOCR)."""
+        if len(todo) > 400:
+            notes.append(f"{len(todo)} table cells: too many for Patram, used TrOCR")
+            return False
+        for cell, line in todo:
+            if self.cancelled:
+                break
+            crop = (_trim_ink(imaging.crop_box(img, cell.box, pad=0)) if line is None
+                    else imaging.crop_poly(img, line.poly))
+            try:
+                text, conf = pt.read_crop(crop, "line")
+            except Exception as e:
+                notes.append(f"Patram cell reading failed ({e}); used TrOCR")
+                return False
+            if not text:
+                continue
+            if line is None:
+                if conf >= 0.5:
+                    x1, y1, x2, y2 = cell.box
+                    cell.lines = [Line(text=text, conf=conf, poly=[[x1, y1], [x2, y1], [x2, y2], [x1, y2]],
+                                       source="patram")]
+            elif self.s.mode == "handwritten" or (conf >= 0.6 and conf >= line.conf - 0.1):
+                line.alt_text, line.alt_conf = line.text, line.conf
+                line.text, line.conf, line.source = text, conf, "patram"
+            else:
+                line.alt_text, line.alt_conf = text, conf
+        notes.append(f"Patram read {len(todo)} table cell(s)")
+        return True
+
     # ------------------------------------------------------------ pipeline
     def process_file(self, path: str, progress: Optional[Progress] = None, pages: Optional[list[int]] = None) -> Document:
         self.cancelled = False
@@ -232,11 +365,13 @@ class OCREngine:
         t0 = time.time()
         s = self.s
         say = progress or (lambda m, f: None)
-        img = imaging.limit_size(img, s.max_side)
-        if s.enhance:
-            say("enhancing", 0.02)
-            img = imaging.enhance(img)
-        if self._vlm is None and s.reader != "classic" and s.mode != "printed" and vlm.available():
+        notes: list[str] = []
+        if s.enhance not in ("off", False):
+            say("cleaning up the scan", 0.02)
+        img, quality = cleanup.prepare(img, s.enhance, s.max_side, s.dewarp, notes)
+        patram_hand = self.patram_ready() and s.patram_hand_pages
+        if (self._vlm is None and s.reader != "classic" and s.mode != "printed" and vlm.available()
+                and not patram_hand):
             try:  # load the AI reader before Paddle's models (see vlm_model)
                 import torch
 
@@ -257,12 +392,19 @@ class OCREngine:
             if abs(skew) > 0.3:
                 img = imaging.rotate_free(img, -skew)
         page = Page(index=index, image=img, rotation=rot, skew=skew)
+        page.notes.extend(notes)
 
         if s.mode == "formula":
             say("reading formula", 0.3)
             h, w = img.shape[:2]
             latex = ""
-            if s.reader != "classic" and vlm.available():
+            pt = self._pt(s.patram_formulas, page.notes)
+            if pt is not None:
+                try:
+                    latex = pt.read(img, task="formula", max_new_tokens=600).strip().strip("$").strip()
+                except Exception as e:
+                    page.notes.append(f"Patram failed: {e}")
+            if not latex and s.reader != "classic" and vlm.available():
                 try:
                     latex = self.vlm_model().read(img, task="formula", max_new_tokens=600).strip().strip("$").strip()
                 except Exception as e:
@@ -282,9 +424,20 @@ class OCREngine:
         if s.tables:
             say("ruled tables", 0.25)
             grid_blocks, lines = self._grid_tables(img, lines, page.notes, say)
+        kind = self._page_kind(all_lines, quality)
+        readers = []  # page readers to try, best first
+        pt = self._pt({"hand": s.patram_hand_pages, "poor": s.patram_poor_pages,
+                       "clean": s.patram_clean_pages}[kind], page.notes)
+        if pt is not None:
+            readers.append(("Patram", pt))
         if self._use_vlm(all_lines):
-            say(f"AI page reader ({self.vlm_device()}) - reading the whole page", 0.35)
+            readers.append(("GLM-OCR", None))
+        for name, reader in readers:
+            say(f"AI page reader {name} - reading the whole page", 0.35)
             try:
+                if reader is None:
+                    reader = self.vlm_model()
+                dev = "GPU" if getattr(reader, "device", "cpu") == "cuda" else "CPU"
                 h, w = img.shape[:2]
                 rest = img
                 if grid_blocks:  # the tables are done; let the AI reader see only the rest
@@ -294,19 +447,22 @@ class OCREngine:
                         rest[max(0, y1 - 4):y2 + 4, max(0, x1 - 4):x2 + 4] = 255
                 blocks = []
                 if not grid_blocks or len(lines) >= 1:
-                    md = self.vlm_model().read(rest)
+                    md = reader.read(rest)
                     page.markdown = md
                     blocks = vlm.to_blocks(md, _join_words(list(lines)), w, h)
+                    if name == "Patram":
+                        _patram_confidences(blocks, reader)
                 page.blocks = _reading_order(blocks + grid_blocks, w)
-                page.notes.append(f"read by GLM-OCR on {self.vlm_device()}")
+                page.notes.append(f"read by {name} on {dev} ({kind} page)")
                 self._apply_corrections(page)
                 page.seconds = time.time() - t0
                 return page
-            except Exception as e:  # fall back to the classic pipeline
-                page.notes.append(f"AI reader failed ({e}); used classic OCR")
+            except Exception as e:  # next reader, then the classic pipeline
+                page.notes.append(f"{name} failed ({e})")
         if s.mode in ("auto", "handwritten"):
             say("handwriting", 0.45)
             self._handwriting(img, lines, force=s.mode == "handwritten", notes=page.notes)
+        self._patram_lines(img, lines, page.notes, say)
 
         regions = []
         if s.layout or s.tables or s.formulas:
@@ -397,6 +553,9 @@ class OCREngine:
         return out
 
     def _read_cells_handwriting(self, img: np.ndarray, todo: list[tuple], notes: list) -> None:
+        pt = self._pt(self.s.patram_cells, notes)
+        if pt is not None and self._patram_cells(img, todo, notes, pt):
+            return
         try:
             reader = self.hw_model()
         except Exception as e:
@@ -591,7 +750,7 @@ class OCREngine:
         if words or len(text) > 80:
             return
         try:
-            latex = self.formula_model().read(imaging.crop_box(img, b.bbox), hint=text)
+            latex = self._read_formula(imaging.crop_box(img, b.bbox), hint=text)
         except Exception:
             return
         if re.search(r"\\[a-zA-Z]+|[\^_]", latex or ""):
@@ -615,8 +774,8 @@ class OCREngine:
                 say("formula", 0.85)
                 hint = " ".join(l.text for l in b.lines)
                 try:
-                    b.latex = self.formula_model().read(imaging.crop_box(img, r["bbox"]), hint=hint,
-                                                        quick=bool(r.get("auto")))
+                    b.latex = self._read_formula(imaging.crop_box(img, r["bbox"]), hint=hint,
+                                                 quick=bool(r.get("auto")))
                 except Exception:
                     b.latex = ""
                 if not _plausible_latex(b.latex, hint):
@@ -639,6 +798,18 @@ class OCREngine:
         from .tables import parse_table_html
 
         roi = imaging.crop_box(img, b.bbox, pad=0)
+        pt = self._pt(self.s.patram_tables)
+        if pt is not None:
+            try:
+                out = pt.read(roi, task="table", max_new_tokens=3000)
+                m = re.search(r"<table.*?</table>", out, re.S | re.I)
+                rows = [r for r in out.splitlines() if r.strip().startswith("|")]
+                cells = parse_table_html(m.group(0)) if m else (vlm._md_table_cells(rows) if rows else [])
+                if cells:
+                    b.html, b.cells = (m.group(0) if m else ""), cells
+                    return
+            except Exception:
+                pass  # SLANet below
         try:
             res, _ = self.struct_model().table_system(roi, False)
             b.html = res.get("html", "") if isinstance(res, dict) else ""
@@ -724,6 +895,31 @@ def _trim_ink(crop: np.ndarray, pad: int = 6) -> np.ndarray:
     y1, y2 = max(0, ys.min() - pad), min(crop.shape[0], ys.max() + pad)
     x1, x2 = max(0, xs.min() - pad), min(crop.shape[1], xs.max() + pad)
     return crop[y1:y2, x1:x2]
+
+
+def _low_confidence(lines: list[Line], threshold: float) -> bool:
+    """A printed page that PaddleOCR read with doubts (poor scan, unusual font)."""
+    if len(lines) < 3:
+        return True  # (almost) nothing found: let the better reader try
+    weights = [max(1, len(l.text)) for l in lines]
+    mean = float(np.average([l.conf for l in lines], weights=weights))
+    low = sum(1 for l in lines if l.conf < threshold) / len(lines)
+    return mean < 0.95 or low > 0.2
+
+
+def _patram_confidences(blocks: list[Block], reader) -> None:
+    """Patram's per-line token confidence replaces the fixed 0.95 of AI-read lines,
+    so doubtful words are flagged for review like the classic reader's."""
+    conf = reader.line_confidences()
+    if not conf:
+        return
+    for b in blocks:
+        for l in b.lines:
+            if l.source == "vlm":
+                l.source = "patram"
+                c = conf.get(vlm._plain(l.text))
+                if c is not None:
+                    l.conf = c
 
 
 def looks_handwritten(lines: list[Line]) -> bool:

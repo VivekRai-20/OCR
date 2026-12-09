@@ -14,7 +14,7 @@ class Line:
     text: str
     conf: float
     poly: list  # 4 points [[x, y], ...] in page-image coordinates
-    source: str = "print"  # print | hand | formula
+    source: str = "print"  # print | hand | vlm | patram | formula
     alt_text: str = ""     # the other recogniser's reading, if any
     alt_conf: float = 0.0
 

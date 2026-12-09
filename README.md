@@ -16,6 +16,69 @@ Measured word accuracy on the Chemical Kinetics notes (hand-transcribed pages 1,
 
 Speed: about 35-45 s per page on an NVIDIA GTX 1650 (4 GB). On a CPU it takes 5-15 minutes per page, so a GPU is strongly recommended. `install.bat` installs the CUDA build of torch from `wheels\gpu` automatically when `nvidia-smi` is present.
 
+## Scan cleanup (poor scans and phone photos)
+
+*Settings > Image preparation > Scan cleanup* (default **Auto**). Each page is measured first
+(blur, noise, ink contrast, uneven lighting, text size, photo of a sheet on a background) and
+only the steps it needs are applied; a clean scan passes through unchanged:
+
+1. **Page crop + perspective fix** for photos: the sheet is found and flattened.
+2. **Flatten curled pages** (optional, *Flatten curled pages*): needs `models/preprocess/UVDoc.onnx`
+   (downloaded by `tools/fetch_patram.py`). Not yet tested on real curled pages; off by default.
+3. **Text-size aware resizing**: small text is enlarged (up to 2x); big pages are only shrunk as far
+   as the text stays readable (Max page size is respected otherwise).
+4. **Shadow / uneven-lighting removal**: the paper's light field is divided out; ink keeps its colour.
+5. **Gentle denoise** (only on clearly noisy pages), **contrast stretch** (faded pages),
+   **sharpen** (blurred pages).
+
+*Strong* uses lower thresholds, *Off* uses the image as it is. Pages are never turned into pure
+black and white (the AI readers read grey/colour better). What was done is listed in the page
+notes, e.g. `cleanup: page cropped and flattened, shadows / uneven lighting removed`.
+
+Measured with PaddleOCR on degraded copies of the test page (word accuracy, Off -> Auto):
+shadow 0.80 -> 0.84, faded 0.83 -> 0.86, low resolution 0.76 -> 0.80, blurred 0.79 -> 0.80,
+noisy 0.84 -> 0.86, phone photo 0.83 -> 0.83, clean 0.89 -> 0.89 (unchanged).
+
+## Patram (optional AI reader, for a GPU workstation)
+
+[Patram 1.5](https://huggingface.co/bharatgenai/Patram1.5-7B) by BharatGen (7.8B parameters,
+Apache 2.0) reads document images directly. It is **optional**: with *Use Patram* off the app
+works exactly as before, and the old PC (8 GB RAM, GTX 1650) does not need it.
+
+**Where it is used is up to you** (*Settings > Patram*); every combination is allowed:
+
+| Tick box | What Patram does | Default |
+|---|---|---|
+| Handwritten pages | reads the whole page (instead of GLM-OCR / TrOCR) | on |
+| Poor scans / low-confidence printed pages | reads the whole page when the scan is poor or PaddleOCR is unsure | on |
+| Clean printed pages | reads clean printed pages too | **off** (PaddleOCR is already accurate there) |
+| Handwritten / doubtful cells in ruled tables | reads those cells (the grid itself stays exact) | on |
+| Doubtful lines | re-reads lines PaddleOCR / TrOCR were unsure of; the old reading is kept as the alternative | on |
+| Tables without ruling lines | table structure as HTML (instead of SLANet) | on |
+| Formulas | LaTeX for equations; LaTeX-OCR is used when Patram's answer does not look like maths | on |
+
+*Reader: Classic only* switches all AI readers off, Patram included. If Patram is missing or fails,
+the page is read by the usual readers and the page notes say why. Patram lines carry a confidence
+(from its token probabilities), so doubtful words are still flagged for review, and each line is
+matched to PaddleOCR's line positions, so the page view and searchable PDF keep working.
+
+**Precision** (*Auto* by default): full precision (bf16) when the GPU has 20 GB or more; on a 16 GB
+card (RTX 2000 Ada) Auto uses **8-bit**, which is close to full accuracy. *Full precision* on a 16 GB
+card also works (the part that does not fit stays in RAM) but is slower; *4-bit* is fastest.
+
+**Setup** (once):
+
+1. On a PC with internet: accept the conditions at https://huggingface.co/bharatgenai/Patram1.5-7B,
+   create a read token (huggingface.co > Settings > Access Tokens), then in the OCR folder run
+   `python tools\fetch_patram.py --token hf_xxx` (about 16 GB model + 3.5 GB packages).
+2. Copy the OCR folder to the workstation (or just `models\patram`, `models\preprocess`,
+   `wheels\patram`) and run `install_patram.bat`. It creates `.venv-patram` (Patram needs
+   transformers 4.57 / torch 2.10, so it gets its own environment; the app's `.venv` is untouched)
+   and runs a self-test.
+3. In the app tick *Use Patram* and the tasks you want. CLI: `python cli.py file.pdf --patram hand poor cells`.
+
+Patram's log is `user\patram.log`.
+
 ## Ruled tables (forms, data sheets)
 
 Tables drawn with lines are rebuilt from the lines themselves (`ocrapp/grid_tables.py`), so any layout works: every row and column, merged cells (row and column spans) and **empty cells**, which stay empty in Excel, Word and HTML. Each cell is read on its own: printed text with PaddleOCR, handwritten entries with the handwriting model. In columns that are mostly numbers, common handwriting slips are corrected (7 read as F, 501-20 → 501.20). Writing beside or around the table is read as normal text. Ruled notebook paper and scanned page edges are not mistaken for tables. Tables without lines still use the SLANet table model.
@@ -67,7 +130,7 @@ Requirements: Windows 10/11 64-bit, about 4 GB of disk space and 8 GB of RAM. It
 
 * **Open files / Open folder**, or drag files onto the window. Press **Run OCR** (F5) for the selected file or **Run all**.
 * The page shows coloured boxes per block. Lines in red have low confidence. Click a block, or pick it in the list, to correct it. Text, table cells and LaTeX are all editable, and formulas get a live preview. Your corrections are what gets exported.
-* **Content** chooses *Auto*, *Printed*, *Handwritten*, or *Whole image is one formula*. Layout, tables, formulas, auto-rotate, straightening and scan enhancement can be switched on and off, and the *Advanced* section exposes detector thresholds, the handwriting threshold, beam width, threads and max page size.
+* **Content** chooses *Auto*, *Printed*, *Handwritten*, or *Whole image is one formula*. Layout, tables, formulas, auto-rotate, straightening, scan cleanup (Off / Auto / Strong) and Patram (per task) can be switched on and off, and the *Advanced* section exposes detector thresholds, the handwriting threshold, beam width, threads and max page size.
 * **Rotate 90° & re-read** fixes a page whose orientation was guessed wrong.
 * **Export** saves the current document in one format. **Export all** writes several formats for every recognised file.
 

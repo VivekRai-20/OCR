@@ -1,0 +1,4 @@
+Metadata-Version: 2.1
+Name: torchvision
+Version: 0.25.0
+Summary: Pure-Python stand-in used by the Offline OCR Patram worker

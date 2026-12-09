@@ -1,0 +1,18 @@
+# Patram environment (.venv-patram) - separate from the app's .venv.
+# Patram 1.5's model card: "Tested with torch 2.10.0 and transformers 4.57.6".
+# The CUDA build of torch comes from the PyTorch index (cu128 = CUDA 12.8, works on
+# RTX 2000 Ada and other NVIDIA cards with a recent driver).
+# torchvision is NOT installed: patram/shim/torchvision provides the two functions Patram
+# uses (its native extension can be blocked by Windows Application Control).
+# tools/fetch_patram.py downloads all of these into wheels/patram for offline install.
+torch==2.10.0
+transformers==4.57.6
+accelerate>=1.10
+einops
+pillow
+safetensors
+huggingface_hub
+sentencepiece
+protobuf
+numpy
+bitsandbytes>=0.45   # 8-bit / 4-bit loading for 16 GB cards

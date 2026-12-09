@@ -12,7 +12,8 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
                                QTextBrowser, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
                                QPlainTextEdit, QFrame, QHBoxLayout, QStackedWidget, QToolBar)
 
-from .. import handwriting, imaging
+from .. import cleanup, handwriting, imaging
+from .. import patram as patram_mod
 from ..engine import OCREngine
 from ..exporters import EXPORTERS, export, to_html_string
 from ..paths import OUTPUT, ROOT
@@ -70,16 +71,57 @@ class SettingsPanel(QScrollArea):
         f2 = QFormLayout(g2)
         self.orient = QCheckBox("Auto-rotate pages (0/90/180/270)")
         self.deskew = QCheckBox("Straighten slanted pages")
-        self.enhance = QCheckBox("Enhance poor scans / photos")
+        self.enhance = QComboBox()
+        for k, label in (("auto", "Auto - fix only what the page needs"), ("on", "Strong - for very poor scans"),
+                         ("off", "Off - use the image as it is")):
+            self.enhance.addItem(label, k)
+        self.enhance.setToolTip("Crops photographed pages, removes shadows, enlarges small text, and fixes noise, "
+                                "fading and blur.")
+        self.dewarp = QCheckBox("Flatten curled pages (UVDoc model)")
+        if not cleanup.dewarp_available():
+            self.dewarp.setEnabled(False)
+            self.dewarp.setToolTip(f"Model not installed: {cleanup.UVDOC}")
         self.dpi = QSpinBox()
         self.dpi.setRange(72, 600)
         self.dpi.setSingleStep(50)
         self.dpi.setSuffix(" dpi")
         f2.addRow(self.orient)
         f2.addRow(self.deskew)
-        f2.addRow(self.enhance)
+        f2.addRow("Scan cleanup", self.enhance)
+        f2.addRow(self.dewarp)
         f2.addRow("PDF render", self.dpi)
         lay.addWidget(g2)
+
+        gp = QGroupBox("Patram (optional AI reader)")
+        fp = QFormLayout(gp)
+        self.use_patram = QCheckBox("Use Patram where it is switched on below")
+        self.patram_state = QLabel()
+        self.patram_state.setWordWrap(True)
+        self.pt_hand = QCheckBox("Handwritten pages")
+        self.pt_poor = QCheckBox("Poor scans / low-confidence printed pages")
+        self.pt_clean = QCheckBox("Clean printed pages")
+        self.pt_cells = QCheckBox("Handwritten / doubtful cells in ruled tables")
+        self.pt_lines = QCheckBox("Doubtful lines (re-read)")
+        self.pt_tables = QCheckBox("Tables without ruling lines")
+        self.pt_formulas = QCheckBox("Formulas -> LaTeX")
+        self.pt_prec = QComboBox()
+        for k, label in (("auto", "Auto (full on 20 GB+ GPUs, else 8-bit)"), ("bf16", "Full precision (most exact, slower)"),
+                         ("int8", "8-bit (near full accuracy)"), ("nf4", "4-bit (fastest, least exact)")):
+            self.pt_prec.addItem(label, k)
+        self.pt_side = QSpinBox()
+        self.pt_side.setRange(800, 3000)
+        self.pt_side.setSingleStep(100)
+        self.pt_side.setSuffix(" px")
+        fp.addRow(self.use_patram)
+        fp.addRow(self.patram_state)
+        fp.addRow(QLabel("Use Patram for:"))
+        for cb in (self.pt_hand, self.pt_poor, self.pt_clean, self.pt_cells, self.pt_lines, self.pt_tables,
+                   self.pt_formulas):
+            fp.addRow(cb)
+        fp.addRow("Precision", self.pt_prec)
+        fp.addRow("Page size for Patram", self.pt_side)
+        self.use_patram.toggled.connect(self._patram_enable)
+        lay.addWidget(gp)
 
         g3 = QGroupBox("Advanced")
         f3 = QFormLayout(g3)
@@ -119,12 +161,25 @@ class SettingsPanel(QScrollArea):
         lay.addStretch(1)
         self.setWidget(w)
         self.load()
-        for wdg in (self.mode, self.hw_model, self.det, self.reader, self.vlm_dev):
+        for wdg in (self.mode, self.hw_model, self.det, self.reader, self.vlm_dev, self.enhance, self.pt_prec):
             wdg.currentIndexChanged.connect(self.save)
-        for wdg in (self.layout_cb, self.tables, self.formulas, self.orient, self.deskew, self.enhance, self.corr):
+        for wdg in (self.layout_cb, self.tables, self.formulas, self.orient, self.deskew, self.dewarp, self.corr,
+                    self.use_patram, self.pt_hand, self.pt_poor, self.pt_clean, self.pt_cells, self.pt_lines,
+                    self.pt_tables, self.pt_formulas):
             wdg.toggled.connect(self.save)
-        for wdg in (self.dpi, self.hw_thr, self.box_thr, self.unclip, self.drop, self.beams, self.threads, self.maxside):
+        for wdg in (self.dpi, self.hw_thr, self.box_thr, self.unclip, self.drop, self.beams, self.threads, self.maxside,
+                    self.pt_side):
             wdg.valueChanged.connect(self.save)
+
+    def _patram_enable(self, *_):
+        why = patram_mod.status()
+        self.patram_state.setText("Installed" + (" - used only for the tasks ticked below" if self.use_patram.isChecked()
+                                                 else " - off: the app works as before")
+                                  if not why else f"Not available: {why}")
+        on = self.use_patram.isChecked()
+        for w in (self.pt_hand, self.pt_poor, self.pt_clean, self.pt_cells, self.pt_lines, self.pt_tables,
+                  self.pt_formulas, self.pt_prec, self.pt_side):
+            w.setEnabled(on)
 
     def reload_models(self) -> None:
         cur = self.s.hw_model
@@ -146,7 +201,20 @@ class SettingsPanel(QScrollArea):
         self.formulas.setChecked(s.formulas)
         self.orient.setChecked(s.auto_orient)
         self.deskew.setChecked(s.deskew)
-        self.enhance.setChecked(s.enhance)
+        self.enhance.setCurrentIndex(max(0, self.enhance.findData(
+            {True: "auto", False: "off"}.get(s.enhance, s.enhance))))  # type: ignore[arg-type]
+        self.dewarp.setChecked(s.dewarp)
+        self.use_patram.setChecked(s.use_patram)
+        self.pt_hand.setChecked(s.patram_hand_pages)
+        self.pt_poor.setChecked(s.patram_poor_pages)
+        self.pt_clean.setChecked(s.patram_clean_pages)
+        self.pt_cells.setChecked(s.patram_cells)
+        self.pt_lines.setChecked(s.patram_lines)
+        self.pt_tables.setChecked(s.patram_tables)
+        self.pt_formulas.setChecked(s.patram_formulas)
+        self.pt_prec.setCurrentIndex(max(0, self.pt_prec.findData(s.patram_precision)))
+        self.pt_side.setValue(s.patram_max_side)
+        self._patram_enable()
         self.dpi.setValue(s.pdf_dpi)
         self.det.setCurrentIndex(max(0, self.det.findData(s.det_model)))
         self.hw_thr.setValue(s.hw_threshold)
@@ -164,7 +232,14 @@ class SettingsPanel(QScrollArea):
         s.reader = self.reader.currentData()
         s.vlm_device = self.vlm_dev.currentData()
         s.layout, s.tables, s.formulas = self.layout_cb.isChecked(), self.tables.isChecked(), self.formulas.isChecked()
-        s.auto_orient, s.deskew, s.enhance = self.orient.isChecked(), self.deskew.isChecked(), self.enhance.isChecked()
+        s.auto_orient, s.deskew = self.orient.isChecked(), self.deskew.isChecked()
+        s.enhance, s.dewarp = self.enhance.currentData(), self.dewarp.isChecked()
+        s.use_patram = self.use_patram.isChecked()
+        s.patram_hand_pages, s.patram_poor_pages = self.pt_hand.isChecked(), self.pt_poor.isChecked()
+        s.patram_clean_pages, s.patram_cells = self.pt_clean.isChecked(), self.pt_cells.isChecked()
+        s.patram_lines, s.patram_tables = self.pt_lines.isChecked(), self.pt_tables.isChecked()
+        s.patram_formulas = self.pt_formulas.isChecked()
+        s.patram_precision, s.patram_max_side = self.pt_prec.currentData(), self.pt_side.value()
         s.pdf_dpi = self.dpi.value()
         s.det_model = self.det.currentData()
         s.hw_model = self.hw_model.currentData() or ""
@@ -685,7 +760,8 @@ class MainWindow(QMainWindow):
         QMessageBox.about(self, "Offline OCR", (
             "<b>Offline OCR</b><br>Runs entirely on this PC - no internet needed.<br><br>"
             "Text: PaddleOCR PP-OCRv4<br>Layout + tables: PP-Structure (PicoDet CDLA, SLANet)<br>"
-            "Handwriting: TrOCR (fine-tunable)<br>Formulas: LaTeX-OCR (ONNX)<br><br>"
+            "Handwriting: TrOCR (fine-tunable)<br>Formulas: LaTeX-OCR (ONNX)<br>"
+            "Optional AI readers: GLM-OCR, Patram 1.5 (BharatGen)<br><br>"
             f"Project folder: {ROOT}"))
 
     def closeEvent(self, e):  # noqa: N802
@@ -693,4 +769,8 @@ class MainWindow(QMainWindow):
         if self.worker and self.worker.isRunning():
             self.worker.stop()
             self.worker.wait(3000)
+        try:
+            self.engine.close()  # stops the Patram worker process, if it was started
+        except Exception:
+            pass
         super().closeEvent(e)

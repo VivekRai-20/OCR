@@ -9,6 +9,13 @@ wheels/
 installers/
 models/
 build_tools/
+# Patram (optional AI reader): its own environment, the 16 GB model and its
+# offline packages stay out of git - install_patram.bat / tools/fetch_patram.py
+# recreate them. (Covered by the lines above; listed so nobody removes them by mistake.)
+.venv-patram/
+models/patram/
+models/preprocess/
+wheels/patram/
 
 # ---------------------------------------------------------------------------
 # Generated / personal data
@@ -66,3 +73,11 @@ desktop.ini
 .DS_Store
 .env
 .env.*
+
+# Hugging Face downloads / tokens (never commit a token)
+.cache/
+.huggingface/
+*.incomplete
+hf_token*
+*.token
+patram_*/
