@@ -485,7 +485,13 @@ class OCREngine:
         from . import grid_tables
 
         try:
-            tables = grid_tables.find_tables(img)
+            # fills (shaded rows, coloured headers, halftone dots) flattened to white;
+            # cells are read from this image too, so text on dark fills reads well
+            clean, shaded = grid_tables.prepare(img)
+            tables = grid_tables.find_tables(clean, shaded=shaded)
+            if shaded.any():  # read shaded cells from the flattened image, the rest as scanned
+                img = img.copy()
+                img[shaded > 0] = clean[shaded > 0]
         except Exception as e:
             notes.append(f"ruled-table detection failed: {e}")
             return [], lines
