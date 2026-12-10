@@ -58,12 +58,12 @@ def prepare() -> None:
             import torch  # noqa: F401  (load torch DLLs before paddle)
         except Exception:
             pass
+    # imgaug / lmdb are training-only and never used here. They are not even tried:
+    # importing imgaug loads scikit-image's compiled parts (_felzenszwalb_cy,
+    # _watershed_cy), which Windows Application Control blocks with a popup.
     for name, subs in (("imgaug", ("imgaug.augmenters",)), ("lmdb", ())):
-        try:
-            importlib.import_module(name)
-        except Exception:
-            _stub(name)
-            for s in subs:
-                _stub(s)
-            if subs:
-                sys.modules[name].augmenters = sys.modules[subs[0]]  # type: ignore[attr-defined]
+        _stub(name)
+        for s in subs:
+            _stub(s)
+        if subs:
+            sys.modules[name].augmenters = sys.modules[subs[0]]  # type: ignore[attr-defined]
